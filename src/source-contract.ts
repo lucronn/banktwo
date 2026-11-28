@@ -300,6 +300,20 @@ function assetResources(value: unknown, carId: string, origin: string, secret: s
       }
     } catch { /* Ignore documents outside the selected source vehicle or query allowlist. */ }
   };
+  // Banktwo sometimes represents the entire article as a typed HAL document.
+  // Only the selected article's own relation can authorize this PDF route.
+  if (!legacy && article?.content === "" && !authoredField && !article.body &&
+      !article.pdf && ![article.blocks, article.steps].some(rows => Array.isArray(rows) && rows.length)) {
+    const pdf = object(object(article._links)?.pdf);
+    const href = pdf?.href;
+    if (typeof href === "string" && pdf?.templated !== true && href.startsWith(origin + "/") &&
+        !/[\s\\?#]|\/(?:\.|\.\.)(?:\/|$)|%2[ef]|%5c/i.test(href)) {
+      try {
+        const path = contentPath(href, carId, origin);
+        if (/^\/api\/v1\/content\/carids\/\d{1,20}\/[^/]+\/[^/]+\/pdf$/.test(path)) declare(path, href);
+      } catch { /* The relation must stay within the selected vehicle. */ }
+    }
+  }
   const visit = (item: unknown, depth: number, documentText = false) => {
     if (depth > 12 || refs.size >= 128) return;
     if (typeof item === "string") {
