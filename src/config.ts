@@ -39,8 +39,9 @@ function nonNegativeInteger(env: NodeJS.ProcessEnv, key: string, fallback: numbe
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const upstreamBaseUrl = env.UPSTREAM_BASE_URL?.trim() || "https://autoapitwo.vercel.app";
   const upstream = new URL(upstreamBaseUrl);
-  if (upstream.protocol !== "https:" || upstream.username || upstream.password || upstream.pathname !== "/" || upstream.search || upstream.hash) {
-    throw new Error("UPSTREAM_BASE_URL must be an HTTPS origin without credentials or a path");
+  const localUpstream = upstream.protocol === "http:" && upstream.hostname === "127.0.0.1" && upstream.port === "3103";
+  if ((!localUpstream && upstream.protocol !== "https:") || upstream.username || upstream.password || upstream.pathname !== "/" || upstream.search || upstream.hash) {
+    throw new Error("UPSTREAM_BASE_URL must be an HTTPS origin or the VPS loopback upstream without credentials or a path");
   }
   const opaqueRefSecret = env.OPAQUE_REF_SECRET?.trim();
   if (opaqueRefSecret && Buffer.byteLength(opaqueRefSecret) < 32) throw new Error("OPAQUE_REF_SECRET must contain at least 32 bytes");
