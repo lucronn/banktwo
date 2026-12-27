@@ -11,8 +11,20 @@ export class UpstreamClient {
   private cacheBytes = 0;
   private activeRequests = 0;
   private retryAt = 0;
+  private status: "unverified" | "ready" | "unavailable" = "unverified";
   private readonly requestQueue: Array<() => void> = [];
   constructor(private readonly config: Config, private readonly fetcher: typeof fetch = fetch) {}
+
+  get readiness() {
+    if (this.status === "unverified" && !this.config.requireUpstreamSuccess) return "ready";
+    return this.status;
+  }
+
+  recordFailure(error: ConnectorError) {
+    if (["upstream_error", "upstream_timeout", "invalid_upstream_response", "unauthorized", "rate_limited"].includes(error.code)) {
+      this.status = "unavailable";
+    }
+  }
 
   async read(path: string, accept: string, ttlSeconds = this.config.cacheTtlSeconds): Promise<UpstreamResponse> {
     const url = this.safeUrl(path);
@@ -57,8 +69,15 @@ export class UpstreamClient {
   private async fetchResponse(url: string, accept: string): Promise<FetchedResponse> {
     if (this.activeRequests >= this.config.maxConcurrentUpstream) await new Promise<void>((resolve) => this.requestQueue.push(resolve));
     this.activeRequests += 1;
-    try { return await this.fetchBounded(url, accept); }
-    finally { this.activeRequests -= 1; this.requestQueue.shift()?.(); }
+    try {
+      const response = await this.fetchBounded(url, accept);
+      // Only live responses can establish recovery. Cached data can outlast an outage.
+      if (response.body.length > 0) this.status = "ready";
+      return response;
+    } finally {
+      this.activeRequests -= 1;
+      this.requestQueue.shift()?.();
+    }
   }
 
   private async fetchBounded(url: string, accept: string): Promise<FetchedResponse> {
@@ -85,7 +104,11 @@ export class UpstreamClient {
   private async fetchOnce(url: string, accept: string): Promise<FetchedResponse> {
     let response: Response;
     try {
-      response = await this.fetcher(url, { method: "GET", headers: { accept }, redirect: "manual", signal: AbortSignal.timeout(this.config.requestTimeoutMs) });
+      const headers: Record<string, string> = { accept };
+      if (this.config.upstreamBearerToken) {
+        headers.authorization = `Bearer ${this.config.upstreamBearerToken}`;
+      }
+      response = await this.fetcher(url, { method: "GET", headers, redirect: "manual", signal: AbortSignal.timeout(this.config.requestTimeoutMs) });
     } catch (error) {
       if (error instanceof DOMException && error.name === "TimeoutError") throw new ConnectorError("upstream_timeout", "Banktwo upstream request timed out", 504);
       throw new ConnectorError("upstream_error", "Banktwo upstream could not be reached", 502);
@@ -94,7 +117,12 @@ export class UpstreamClient {
     if (!response.ok) {
       const retryAfter = Number(response.headers.get("retry-after"));
       if (response.status === 404) throw new ConnectorError("not_found", "Banktwo source resource was not found", 404, response.status);
-      if (response.status === 401 || response.status === 403) throw new ConnectorError("unauthorized", "Banktwo source access was denied", 401, response.status);
+      if (response.status === 401 || response.status === 403) {
+        if (this.config.upstreamBearerToken) {
+          throw new ConnectorError("upstream_error", "Banktwo provider authorization failed", 502, response.status);
+        }
+        throw new ConnectorError("unauthorized", "Banktwo source access was denied", 401, response.status);
+      }
       if (response.status === 429) throw new ConnectorError("rate_limited", "Banktwo source rate limit was reached", 429, response.status, Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : undefined);
       throw new ConnectorError("upstream_error", "Banktwo upstream request failed", 502, response.status, Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : undefined);
     }

@@ -75,6 +75,39 @@ describe("Banktwo Source Connector v1", () => {
     expect(canonical.body).toContain("asset_resource_refs");
   });
 
+  it("requires a fresh provider read to recover readiness after an outage", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(json([{ year: "2017" }]))
+      .mockResolvedValueOnce(new Response("provider unavailable", { status: 502 }))
+      .mockResolvedValueOnce(json([{ make: "Chrysler" }]));
+    const instance = await createApp(
+      { ...config, retryAttempts: 1, requireUpstreamSuccess: true },
+      fetcher as typeof fetch,
+      async () => true,
+    );
+    apps.push(instance);
+    const initial = await instance.inject("/readyz");
+    expect(initial.statusCode).toBe(503);
+    expect(initial.json()).toEqual({ status: "unverified" });
+    expect(initial.headers["cache-control"]).toBe("no-store");
+    expect(fetcher).not.toHaveBeenCalled();
+
+    const years = { url: "/v1/catalog/years" };
+    const makes = { url: "/v1/catalog/makes?year=2017" };
+    expect((await authed(instance, years)).statusCode).toBe(200);
+    expect((await instance.inject("/readyz")).statusCode).toBe(200);
+    expect((await authed(instance, makes)).statusCode).toBe(502);
+    expect((await instance.inject("/healthz")).statusCode).toBe(200);
+    expect((await instance.inject("/readyz")).statusCode).toBe(503);
+
+    expect((await authed(instance, years)).statusCode).toBe(200);
+    expect((await instance.inject("/readyz")).json()).toEqual({ status: "unavailable" });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect((await authed(instance, makes)).statusCode).toBe(200);
+    expect((await instance.inject("/readyz")).json()).toEqual({ status: "ready" });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
   it("projects catalog records and returns a bounded continuation cursor", async () => {
     const fetcher = vi.fn(async (input: string | URL | Request) => {
       expect(String(input)).toBe("https://source.test/api/v1/fleet/years");

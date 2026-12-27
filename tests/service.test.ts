@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { createApp } from "../src/server.js";
-import type { Config } from "../src/config.js";
+import { loadConfig, type Config } from "../src/config.js";
 import { ConnectorError } from "../src/errors.js";
 
 const config: Config = {
@@ -18,10 +18,94 @@ async function app(fetcher: typeof fetch = fetch, verifyApiKey = async () => tru
   apps.push(instance);
   return instance;
 }
+const callerToken = "adk_banktwo_fixture";
 async function get(instance: FastifyInstance, url: string) {
-  return instance.inject({ url, headers: { authorization: "Bearer adk_banktwo_fixture" } });
+  return instance.inject({ url, headers: { authorization: `Bearer ${callerToken}` } });
 }
 afterEach(async () => { await Promise.all(apps.splice(0).map((instance) => instance.close())); });
+
+describe("Direct upstream authorization", () => {
+  const providerToken = "fixture-provider-token";
+  const direct = loadConfig({
+    UPSTREAM_BASE_URL: config.upstreamBaseUrl,
+    UPSTREAM_BEARER_TOKEN: providerToken,
+    RETRY_DELAY_MS: "0",
+  });
+
+  it("accepts a provider token for an explicit HTTPS origin and keeps it optional", () => {
+    expect(direct.upstreamBearerToken).toBe(providerToken);
+    expect(loadConfig({}).upstreamBearerToken).toBeUndefined();
+    expect(loadConfig({ UPSTREAM_BASE_URL: "http://127.0.0.1:3103" }).upstreamBearerToken).toBeUndefined();
+  });
+
+  it.each([
+    undefined,
+    "  ",
+    "https://autoapitwo.vercel.app",
+    "https://AUTOAPITWO.vercel.app:443/",
+    "https://autoapitwo.vercel.app.",
+    "http://127.0.0.1:3103",
+  ])("rejects a provider token for upstream %s", (origin) => {
+    expect(() => loadConfig({ UPSTREAM_BASE_URL: origin, UPSTREAM_BEARER_TOKEN: providerToken })).toThrow();
+  });
+
+  it.each([" ", "\t", "\n"])("rejects whitespace inside a provider token (%j)", (separator) => {
+    expect(() => loadConfig({
+      UPSTREAM_BASE_URL: config.upstreamBaseUrl,
+      UPSTREAM_BEARER_TOKEN: `fixture${separator}token`,
+    })).toThrow();
+  });
+
+  async function catalog(providerResponse: Response, settings: Config = direct) {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(providerResponse);
+    const instance = await createApp(settings, fetcher, async (token) => token === callerToken);
+    apps.push(instance);
+    const reply = await get(instance, "/v1/catalog/years");
+
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const [url, init] = fetcher.mock.calls[0];
+    expect(String(url)).toBe(`${settings.upstreamBaseUrl}/api/v1/fleet/years`);
+    expect(init?.redirect).toBe("manual");
+    const headers = new Headers(init?.headers);
+    headers.forEach((value) => expect(value).not.toContain(callerToken));
+    const visible = JSON.stringify([reply.headers, reply.body]);
+    expect(visible).not.toContain(providerToken);
+    expect(visible).not.toContain(callerToken);
+    return { reply, headers };
+  }
+
+  it("uses only the provider token upstream after checking the caller key", async () => {
+    const { reply, headers } = await catalog(Response.json([{ year: "2022" }]));
+    expect(reply.statusCode).toBe(200);
+    expect(reply.json().items).toMatchObject([{ year: 2022 }]);
+    expect(headers.get("authorization")).toBe(`Bearer ${providerToken}`);
+  });
+
+  it("omits upstream authorization when the provider token is unset", async () => {
+    const { reply, headers } = await catalog(Response.json([{ year: "2022" }]), config);
+    expect(reply.statusCode).toBe(200);
+    expect(headers.has("authorization")).toBe(false);
+  });
+
+  it("refuses a redirect without following or forwarding it", async () => {
+    const { reply } = await catalog(new Response(null, {
+      status: 302,
+      headers: { location: "https://redirect.test/years" },
+    }));
+    expect(reply.statusCode).toBe(502);
+    expect(reply.headers.location).toBeUndefined();
+    expect(reply.body).not.toContain("redirect.test");
+  });
+
+  it.each([401, 403])("returns one sanitized provider failure for HTTP %i", async (status) => {
+    const { reply, headers } = await catalog(new Response(`private diagnostic: ${providerToken}`, { status }));
+    expect(headers.get("authorization")).toBe(`Bearer ${providerToken}`);
+    expect(reply.statusCode).toBe(502);
+    expect(reply.json().error.code).toBe("UPSTREAM_UNAVAILABLE");
+    expect(reply.body).not.toContain("private diagnostic");
+    expect(reply.json().error).not.toHaveProperty("upstream_status");
+  });
+});
 
 describe("Banktwo read-only connector", () => {
   it.each(["", "&binary=true"])("returns thumbnail bytes without attempting JSON parsing (%s)", async (flag) => {
