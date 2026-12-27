@@ -25,6 +25,18 @@ container. `UPSTREAM_BASE_URL` is the fixed HTTPS origin for the Banktwo source
 and defaults to `https://autoapitwo.vercel.app`; caller input cannot change it.
 The Dockerfile builds and runs this repository alone.
 
+For a provider that serves the same fleet and content API over HTTPS, set
+`UPSTREAM_BASE_URL` to its origin and supply its service credential through
+`UPSTREAM_BEARER_TOKEN`. Provider authentication is independent of the
+incoming Banktwo key. The connector rejects redirects and keeps the credential
+off the loopback gateway and the default Vercel origin.
+
+`/healthz` checks the process. `/readyz` returns 503 after upstream failures
+until a live read succeeds. Set `REQUIRE_UPSTREAM_SUCCESS=true` on a directly
+routed instance to return 503 with `unverified` before the first live read.
+Use an authenticated catalog read to verify a fresh deployment. Readiness
+checks and cache hits never send provider requests.
+
 ## Source Connector v1
 
 - `GET /v1/capabilities`

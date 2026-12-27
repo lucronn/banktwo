@@ -33,7 +33,9 @@ export async function createApp(
   articleIndexCache?: ArticleIndexCache,
 ): Promise<FastifyInstance> {
   const app = Fastify({ logger: false, genReqId: () => randomUUID(), routerOptions: { maxParamLength: 2048 } });
+  const upstream = new UpstreamClient(config, fetcher);
   app.setErrorHandler((error, request, reply) => {
+    if (error instanceof ConnectorError) upstream.recordFailure(error);
     const status = (error as { status?: number }).status || 500;
     reply.code(status).send(request.url.startsWith("/v1/capabilities") || request.url.startsWith("/v1/catalog/") || request.url.startsWith("/v1/vehicle-resolutions") || request.url.startsWith("/v1/vehicles/") || request.url.startsWith("/v1/resources/")
       ? serializeContractError(error, request.id) : serializeError(error, request.id));
@@ -69,7 +71,12 @@ export async function createApp(
     reply.type("application/yaml; charset=utf-8").send(readFileSync(sourceConnectorContractPath(), "utf8")),
   );
   app.get("/healthz", async () => ({ status: "ok" }));
-  app.get("/readyz", async () => ({ status: "ready" }));
+  app.get("/readyz", async (_request, reply) => {
+    const status = upstream.readiness;
+    reply.header("cache-control", "no-store");
+    if (status !== "ready") reply.code(503);
+    return { status };
+  });
   app.addHook("preHandler", async (request) => {
     if (!request.url.split("?", 1)[0].startsWith("/v1/")) return;
     const token = bearerToken(request.headers.authorization);
@@ -77,7 +84,6 @@ export async function createApp(
       throw new ConnectorError("unauthenticated", "A valid Banktwo API key is required", 401);
     }
   });
-  const upstream = new UpstreamClient(config, fetcher);
   registerRoutes(app, { config, upstream });
   registerSourceContractRoutes(app, { config, upstream, articleIndexCache });
   await app.ready();

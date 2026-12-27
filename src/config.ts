@@ -5,6 +5,8 @@ export type Config = {
   port: number;
   apiKeysDatabaseUrl?: string;
   upstreamBaseUrl: string;
+  upstreamBearerToken?: string;
+  requireUpstreamSuccess?: boolean;
   publicBaseUrl: string;
   requestTimeoutMs: number;
   retryAttempts: number;
@@ -43,6 +45,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if ((!localUpstream && upstream.protocol !== "https:") || upstream.username || upstream.password || upstream.pathname !== "/" || upstream.search || upstream.hash) {
     throw new Error("UPSTREAM_BASE_URL must be an HTTPS origin or the VPS loopback upstream without credentials or a path");
   }
+  const upstreamBearerToken = env.UPSTREAM_BEARER_TOKEN?.trim() || undefined;
+  if (upstreamBearerToken) {
+    if (!env.UPSTREAM_BASE_URL?.trim() || upstream.protocol !== "https:" || upstream.hostname.replace(/\.+$/, "") === "autoapitwo.vercel.app") {
+      throw new Error("Provider authentication requires an explicit HTTPS provider origin");
+    }
+    if (!/^[A-Za-z0-9._~+/-]+=*$/.test(upstreamBearerToken)) {
+      throw new Error("Invalid UPSTREAM_BEARER_TOKEN format");
+    }
+  }
   const opaqueRefSecret = env.OPAQUE_REF_SECRET?.trim();
   if (opaqueRefSecret && Buffer.byteLength(opaqueRefSecret) < 32) throw new Error("OPAQUE_REF_SECRET must contain at least 32 bytes");
   if (!opaqueRefSecret && env.NODE_ENV === "production") throw new Error("OPAQUE_REF_SECRET is required in production");
@@ -56,6 +67,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     port: positiveInteger(env, "PORT", 3001),
     apiKeysDatabaseUrl: env.API_KEYS_DATABASE_URL?.trim() || undefined,
     upstreamBaseUrl: upstream.origin,
+    upstreamBearerToken,
+    requireUpstreamSuccess: env.REQUIRE_UPSTREAM_SUCCESS === "true",
     publicBaseUrl: publicBase.origin,
     requestTimeoutMs: positiveInteger(env, "REQUEST_TIMEOUT_MS", 20_000),
     retryAttempts: positiveInteger(env, "RETRY_ATTEMPTS", 3),
